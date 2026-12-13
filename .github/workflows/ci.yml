@@ -39,8 +39,37 @@ jobs:
     - name: Set up Gradle
       uses: gradle/actions/setup-gradle@v4
 
-    - name: Decode android signing key
-      run: echo ${{ secrets.SIGNING_KEY }} | base64 -d > keystore.jks
+    - name: Prepare signing key
+      env:
+        SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        SECRET_KEYSTORE_PWD: ${{ secrets.KEYSTORE_PWD }}
+        SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        SECRET_KEY_PWD: ${{ secrets.KEY_PWD }}
+      run: |
+        if [ -n "$SIGNING_KEY" ]; then
+          echo "$SIGNING_KEY" | base64 -d > keystore.jks
+          KS_PWD="$SECRET_KEYSTORE_PWD"
+          K_ALIAS="$SECRET_KEY_ALIAS"
+          K_PWD="$SECRET_KEY_PWD"
+          echo "Using the configured release keystore"
+        else
+          KS_PWD="helperci"
+          K_ALIAS="helper"
+          K_PWD="helperci"
+          keytool -genkeypair -v \
+            -keystore keystore.jks \
+            -alias "$K_ALIAS" \
+            -keyalg RSA -keysize 4096 -validity 10000 \
+            -storepass "$KS_PWD" -keypass "$K_PWD" \
+            -dname "CN=XiaomiHelper CI, OU=Build, O=Local, L=NA, ST=NA, C=CN"
+          echo "SIGNING_KEY is not configured; generated a throwaway keystore"
+        fi
+        {
+          echo "KEYSTORE_PATH=../keystore.jks"
+          echo "KEYSTORE_PWD=$KS_PWD"
+          echo "KEY_ALIAS=$K_ALIAS"
+          echo "KEY_PWD=$K_PWD"
+        } >> "$GITHUB_ENV"
 
     - name: Prepare Version and Build Type
       run: |
@@ -48,7 +77,12 @@ jobs:
           VC="${{ inputs.version_code }}"
           YY=${VC:0:2}
           MM=${VC:2:2}
-          VN="${YY}.${MM}"
+          PATCH=${VC:4:1}
+          if [ -n "$PATCH" ]; then
+            VN="${YY}.${MM}.${PATCH}"
+          else
+            VN="${YY}.${MM}"
+          fi
         
           echo "CI_VERSION_CODE=$VC" >> $GITHUB_ENV
           echo "CI_VERSION_NAME=$VN" >> $GITHUB_ENV
@@ -72,11 +106,25 @@ jobs:
 
     - name: Build apks
       run: ./gradlew ${{ env.BUILD_TASKS }}
-      env:
-        KEYSTORE_PATH: "../keystore.jks"
-        KEYSTORE_PWD: ${{ secrets.KEYSTORE_PWD }}
-        KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-        KEY_PWD: ${{ secrets.KEY_PWD }}
+
+    - name: Collect apks
+      run: |
+        mkdir -p artifacts
+        find app/build/outputs/apk -name '*.apk' -exec cp {} artifacts/ \;
+        ls -l artifacts
+        {
+          echo "### Build result"
+          echo ""
+          echo "- version: ${CI_VERSION_NAME} (${CI_VERSION_CODE})"
+          echo "- tasks: ${BUILD_TASKS}"
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload apks
+      uses: actions/upload-artifact@v4
+      with:
+        name: XiaomiHelper-${{ env.CI_VERSION_NAME }}-${{ env.CI_VERSION_CODE }}
+        path: artifacts/*.apk
+        if-no-files-found: error
 
     - name: Get tags
       id: tag
@@ -113,4 +161,9 @@ jobs:
           Hyper Helper ${{ env.MAIN_BUILD_TYPE == 'preview' && 'Insider Preview' || 'Stable Release' }}
 
           ${{ env.CHANGELOG }}
-      run: python3 ./scripts/upload.py
+      run: |
+        if [ -z "$BOT_TOKEN" ] || [ -z "$CHANNEL_ID" ]; then
+          echo "Telegram secrets are not configured for this repository; skipping the upload."
+          exit 0
+        fi
+        python3 ./scripts/upload.py
